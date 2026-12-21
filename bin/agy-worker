@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# agy-worker — ejecuta un contrato de tarea con Gemini Helium en un entorno agy minificado.
+# Uso: agy-worker <task.md> [workdir]
+# Env: AGY_WORKER_EFFORT=low|medium|high|xhigh (default high)
+#      AGY_WORKER_MAX=2 (slots globales)  AGY_WORKER_TIMEOUT=45m
+#      AGY_WORKER_SAFE=1 -> --mode auto en vez de --dangerously-skip-permissions
+set -uo pipefail
+
+usage() { echo "uso: agy-worker <task.md> [workdir]" >&2; exit 2; }
+[ $# -ge 1 ] || usage
+TASK=$(realpath -e "$1" 2>/dev/null) || { echo "agy-worker: no existe $1" >&2; exit 2; }
+WORKDIR=$(realpath -e "${2:-$PWD}" 2>/dev/null) || { echo "agy-worker: workdir inválido" >&2; exit 2; }
+
+EFFORT=${AGY_WORKER_EFFORT:-high}
+case "$EFFORT" in low|medium|high|xhigh) ;; *) echo "agy-worker: effort inválido: $EFFORT" >&2; exit 2;; esac
+MODEL="gemini-helium-$EFFORT"
+MAX=${AGY_WORKER_MAX:-2}
+TIMEOUT=${AGY_WORKER_TIMEOUT:-45m}
+WHOME="$HOME/.gemini-worker/home"
+LOCKDIR=/tmp/agy-worker-locks
+AGY=$(command -v agy) || { echo "agy-worker: agy no está en PATH" >&2; exit 127; }
+[ -e "$WHOME/.gemini/oauth_creds.json" ] || { echo "agy-worker: falta $WHOME (auth)" >&2; exit 1; }
+
+# --- semáforo global: MAX slots con flock (se liberan solos si el proceso muere) ---
+mkdir -p "$LOCKDIR"
+slot=""; waited=0
+while :; do
+  for i in $(seq 0 $((MAX - 1))); do
+    exec 9>"$LOCKDIR/slot.$i"
+    if flock -n 9; then slot=$i; break 2; fi
+    exec 9>&-
+  done
+  [ $waited -eq 0 ] && echo "agy-worker: $MAX workers activos, esperando en cola..." >&2
+  waited=$((waited + 1)); sleep 5
+done
+echo "$$ $(date -Is) $TASK" >&9
+
+# --- logs fuera del repo ---
+TS=$(date +%Y%m%d-%H%M%S)
+LOGBASE="$LOCKDIR/logs/$(basename "$WORKDIR")-$TS-$$"
+mkdir -p "$LOCKDIR/logs"
+OUT="$LOGBASE.out"; ERR="$LOGBASE.err"
+
+PROMPT="Directorio de trabajo: $WORKDIR
+Contrato de tarea (archivo $TASK):
+
+$(cat "$TASK")"
+
+if [ "${AGY_WORKER_SAFE:-0}" = 1 ]; then PERM=(--mode auto); else PERM=(--mode accept-edits --dangerously-skip-permissions); fi
+# settings de sesión: base minimalista + trust del workdir (no toca ningún settings.json)
+SETTINGS="$LOGBASE.settings.json"
+jq --arg wd "$WORKDIR" '. + {trustedWorkspaces: [$wd]}' \
+  "$HOME/.gemini-worker/worker-settings.json" >"$SETTINGS" || exit 1
+
+cd "$WORKDIR" || exit 1
+echo "agy-worker: slot $slot | $MODEL | $WORKDIR | log $OUT" >&2
+HOME="$WHOME" "$AGY" \
+  --model "$MODEL" \
+  "${PERM[@]}" \
+  --disable-slash-commands \
+  --settings "$SETTINGS" \
+  --print-timeout "$TIMEOUT" \
+  --output-format text \
+  -p "$PROMPT" >"$OUT" 2>"$ERR" </dev/null
+rc=$?
+
+# salida mínima para el orquestador: última línea DONE (o cola de stderr si falló)
+echo "agy-worker: exit $rc" >&2
+grep -E '^DONE:' "$OUT" | tail -1 || tail -n 3 "$OUT"
+[ $rc -ne 0 ] && { echo "--- stderr (últimas 20) ---" >&2; tail -n 20 "$ERR" >&2; }
+exit $rc
