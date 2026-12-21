@@ -67,11 +67,14 @@ En Claude Code alcanza con `/helium-worker` o con pedir una tarea que encaje. A 
 
 ```bash
 git worktree add -b wt/parser /tmp/wt-parser HEAD
+ln -s "$PWD/node_modules" /tmp/wt-parser/   # si la verificación lo necesita (ver nota abajo)
 $EDITOR /tmp/wt-parser/.tmp/worker-task.md
 agy-worker --dry-run /tmp/wt-parser/.tmp/worker-task.md /tmp/wt-parser   # opcional: ver qué cargaría
 agy-worker /tmp/wt-parser/.tmp/worker-task.md /tmp/wt-parser
 git -C /tmp/wt-parser diff
 ```
+
+> **Dependencias:** el worktree no trae lo ignorado por git (`node_modules`, `.venv`, `.env`). Si la verificación los necesita, symlinkealos desde el repo principal y agregá `/node_modules` (sin barra final, para que cubra el symlink) a `.git/info/exclude`. El worker no instala dependencias; `.env` solo si el test lo exige.
 
 <details>
 <summary><b>Plantilla de contrato</b></summary>
@@ -97,7 +100,7 @@ Agregar soporte de comentarios `#` al parser de config.
 `npx vitest run src/config/parser.test.ts`
 ```
 
-La verificación tiene que ser **acotada** (segundos, no la suite completa). La suite completa la corre Opus al integrar.
+La verificación tiene que ser **acotada** (segundos, no la suite completa; el worker la corre con `timeout 180`). La suite completa la corre Opus al integrar.
 </details>
 
 ### Capacidades por tarea
@@ -114,6 +117,7 @@ effort: high            # low · medium · high · xhigh
 ```
 
 - **Por qué no dejarlas siempre cargadas:** cada MCP, skill o plugin suma definiciones al prompt. Como cada worker arranca sin caché, ese costo se paga entero en cada tarea. Por eso solo se carga lo que la tarea usa de verdad, por ejemplo un navegador cuando hay que verificar una interfaz.
+- **Formato estricto:** listas inline `[a, b]` (también se acepta `- a` multilínea). Una clave desconocida, un bloque `|`/`>` o un mapa anidado cortan con exit 2 antes de gastar cuota, en vez de arrancar en silencio sin lo pedido.
 - **Funciona como lista de permitidos:** solo se puede pedir lo que ya existe en tu configuración.
 - **Catálogo para workers:** `~/.gemini-worker/mcp_catalog.json` define servidores MCP solo para los workers, sin activarlos en tu `agy` normal. Hay un ejemplo en `worker/mcp_catalog.example.json`. Este archivo **no va al repo**, porque puede contener API keys.
 - **Paralelo:** cada worker arma su propio `HOME`, así que dos workers con capacidades distintas pueden correr a la vez.

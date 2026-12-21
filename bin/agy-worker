@@ -5,7 +5,7 @@
 # El contrato puede declarar capacidades en un frontmatter YAML (todas opcionales, default: nada):
 #   ---
 #   mcp: [playwright]      # de ~/.gemini-worker/mcp_catalog.json o ~/.gemini/config/mcp_config.json
-#   skills: [herdr-core]   # de ~/.agents/skills o ~/.claude/skills
+#   skills: [mi-skill]     # de ~/.agents/skills o ~/.claude/skills
 #   plugins: [foo]         # de ~/.gemini/config/plugins
 #   effort: medium         # low|medium|high|xhigh
 #   ---
@@ -33,9 +33,35 @@ if [ "$(head -n1 "$TASK")" = "---" ]; then
   [ -n "$end" ] || die "frontmatter sin cierre '---'"
   FM=$(sed -n "2,$((end - 1))p" "$TASK"); BODY=$(tail -n +"$((end + 1))" "$TASK")
 fi
-fm() { printf '%s\n' "$FM" | sed -nE "s/^$1:[[:space:]]*(.*)$/\1/p" | head -n1 | sed -E 's/#.*//; s/[][,"'\'']/ /g'; }
-read -ra REQ_MCP <<<"$(fm mcp)"; read -ra REQ_SKILLS <<<"$(fm skills)"; read -ra REQ_PLUGINS <<<"$(fm plugins)"
-FM_EFFORT=$(fm effort | tr -d ' ')
+# Claves soportadas: mcp, skills, plugins (lista inline `[a, b]` o multilínea `- a`) y effort (escalar).
+# Cualquier otro formato o clave desconocida corta con exit 2: nunca arrancar en silencio sin lo pedido.
+bad_keys=$(printf '%s\n' "$FM" | sed -nE 's/^([A-Za-z_][A-Za-z0-9_-]*):.*/\1/p' | grep -vxE 'mcp|skills|plugins|effort' | tr '\n' ' ')
+[ -z "$bad_keys" ] || die "frontmatter: clave desconocida: $bad_keys(válidas: mcp, skills, plugins, effort)"
+fm() {
+  printf '%s\n' "$FM" | awk -v k="$1" '
+    function clean(s) { sub(/(^|[[:space:]])#.*/, "", s); gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+    found && !done {
+      if ($0 ~ /^[[:space:]]*(#.*)?$/) next
+      if ($0 ~ /^[[:space:]]*-([[:space:]]|$)/) { s = $0; sub(/^[[:space:]]*-[[:space:]]*/, "", s); out = out " " clean(s); next }
+      if ($0 ~ /^[[:space:]]/) { bad = 1; exit }
+      done = 1
+    }
+    !found && index($0, k ":") == 1 {
+      found = 1; v = clean(substr($0, length(k) + 2))
+      if (v == "") next
+      done = 1
+      if (v ~ /^[|>{&*!]/) { bad = 1; exit }
+      if (v ~ /^\[/) { if (v !~ /\]$/) { bad = 1; exit }; v = substr(v, 2, length(v) - 2) }
+      out = v
+    }
+    END { if (bad) exit 3; gsub(/[,"\047]/, " ", out); print out }'
+}
+for k in mcp skills plugins effort; do
+  v=$(fm "$k") || die "frontmatter: '$k' con formato no soportado (usá '$k: [a, b]' o una lista con '- a')"
+  printf -v "FM_${k^^}" '%s' "$v"
+done
+read -ra REQ_MCP <<<"$FM_MCP"; read -ra REQ_SKILLS <<<"$FM_SKILLS"; read -ra REQ_PLUGINS <<<"$FM_PLUGINS"
+FM_EFFORT=$(tr -d ' ' <<<"$FM_EFFORT")
 for n in "${REQ_MCP[@]}" "${REQ_SKILLS[@]}" "${REQ_PLUGINS[@]}"; do
   [[ "$n" =~ ^[A-Za-z0-9._-]+$ ]] || die "nombre inválido en frontmatter: $n"
 done
@@ -128,7 +154,9 @@ HOME="$RH" "$AGY" \
 rc=$?
 
 echo "agy-worker: exit $rc" >&2
-grep -E '^DONE:' "$OUT" | tail -1 || tail -n 3 "$OUT"
+# La línea DONE puede venir envuelta en Markdown (`DONE: ...`, **DONE: ...**, > DONE: ...): se limpia.
+DONE_LINE=$(grep -E '^[[:space:]>*_`]*DONE:' "$OUT" | tail -n 1 | sed -E 's/^[[:space:]>*_`]+//; s/[[:space:]*`]+$//')
+if [ -n "$DONE_LINE" ]; then printf '%s\n' "$DONE_LINE"; else tail -n 3 "$OUT"; fi
 if [ $rc -ne 0 ]; then
   cp -L "$RG/antigravity-cli/cli.log" "$LOGBASE.cli.log" 2>/dev/null
   echo "--- stderr (últimas 20; cli.log en $LOGBASE.cli.log) ---" >&2; tail -n 20 "$ERR" >&2

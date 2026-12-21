@@ -17,10 +17,11 @@ Wrapper: `~/.local/bin/agy-worker <task.md> <worktree>`. Semáforo global de 2 w
 
 1. **Worktree siempre** (aunque sea una sola tarea: el worker corre sin pedir permisos y así su diff queda aislado de cambios sin commitear):
    `git worktree add -b wt/<nombre> /tmp/wt-<nombre> HEAD`
+   - El worktree no trae lo ignorado por git. Si la verificación necesita `node_modules`, `.venv` o `.env`, symlinkealos desde el repo: `ln -s "$PWD/node_modules" /tmp/wt-<nombre>/`. Agregá `/node_modules`, `/.venv`, `/.env` **sin barra final** a `.git/info/exclude` (una regla `node_modules/` no cubre symlinks y se colarían en el commit del paso 5). El worker no instala dependencias: escribiría en las del repo real. `.env` solo si el test lo exige (su contenido puede terminar en el prompt).
 2. **Contrato** en `/tmp/wt-<nombre>/.tmp/worker-task.md` (agregá `.tmp/` a `.git/info/exclude` si no está). Contexto mínimo, sin prosa:
    ```markdown
    ---
-   mcp: []       # opcional; ver "Capacidades por tarea"
+   mcp: []       # opcional; ver "Capacidades por tarea". Preferí listas inline [a, b]
    skills: []
    effort: high
    ---
@@ -33,7 +34,7 @@ Wrapper: `~/.local/bin/agy-worker <task.md> <worktree>`. Semáforo global de 2 w
    # Especificación
    <firmas, comportamiento esperado, casos borde; pegá snippets clave en vez de pedir que explore>
    # Verificación
-   `<comando ACOTADO: solo el test/módulo tocado, debe terminar en segundos>`
+   `<comando ACOTADO: solo el test/módulo tocado, debe terminar en segundos; el worker lo envuelve en timeout 180>`
    ```
    Nunca le pidas la suite completa ni builds largos: sin llamadas al modelo el caché de Gemini (5 min) muere igual. La suite completa la corre Opus.
 
@@ -41,6 +42,7 @@ Wrapper: `~/.local/bin/agy-worker <task.md> <worktree>`. Semáforo global de 2 w
    - `mcp: [nombre]` → de `~/.gemini-worker/mcp_catalog.json` (catálogo solo para workers) o `~/.gemini/config/mcp_config.json`. Ej.: navegador/Playwright solo si tiene que verificar UI.
    - `skills: [nombre]` → de `~/.agents/skills` o `~/.claude/skills`. Solo si el worker necesita ese procedimiento.
    - `plugins: [nombre]` → de `~/.gemini/config/plugins`.
+   - Formato: listas inline `[a, b]` (también acepta `- a` multilínea). Claves desconocidas, bloques `|`/`>` o mapas anidados fallan con exit 2.
    - Nombres inexistentes fallan antes de arrancar (exit 2, sin gastar cuota). Para ver qué cargaría: `agy-worker --dry-run <task.md> <worktree>`.
 3. **Ejecutar siempre en background** (Bash `run_in_background: true`; esperar la notificación de fin, no hacer polling ni sleep). Hasta 2 a la vez, cada uno en su worktree:
    `~/.local/bin/agy-worker /tmp/wt-<nombre>/.tmp/worker-task.md /tmp/wt-<nombre>`
@@ -54,7 +56,7 @@ Wrapper: `~/.local/bin/agy-worker <task.md> <worktree>`. Semáforo global de 2 w
    - Diff malo: corregí vos lo puntual, o re-delegá con un contrato más preciso (máx. 1 reintento antes de hacerlo directo).
 
 ## Plan B: cuota de agy agotada
-Si `agy usage` muestra la cuota semanal agotada (o el worker sale por quota/rate limit), usar el mismo contrato y el mismo worktree con el worker Qwen en Colab: activá las skills `colab-qwen4-strata` y `herdr-core` y lanzá el template `qwen-colab` (`qwen-colab-fast` para mecánico) apuntando a `/tmp/wt-<nombre>`. Revisión e integración idénticas (pasos 4–5). Apagá Colab al terminar el bloque.
+Si `agy usage` muestra la cuota semanal agotada (o el worker sale por quota/rate limit), el mismo contrato y el mismo worktree sirven con cualquier otro worker de CLI (modelo local o remoto). Revisión e integración idénticas (pasos 4–5). El worker alternativo concreto de cada máquina se documenta en sus instrucciones globales (`AGENTS.md` / `CLAUDE.md`), no acá.
 
 ## Notas
 - Entorno del worker: HOME efímero en `/tmp/agy-worker-locks/run-*` armado desde la base `~/.gemini-worker/home` (auth enlazada a `~/.gemini`, reglas en `~/.gemini-worker/GEMINI.md`) + las capacidades del frontmatter; se borra al terminar (`AGY_WORKER_KEEP=1` lo conserva). Si falla, el `cli.log` de agy queda en `/tmp/agy-worker-locks/logs/*.cli.log`.
