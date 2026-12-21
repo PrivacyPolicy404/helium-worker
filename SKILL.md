@@ -19,6 +19,11 @@ Wrapper: `~/.local/bin/agy-worker <task.md> <worktree>`. Semáforo global de 2 w
    `git worktree add -b wt/<nombre> /tmp/wt-<nombre> HEAD`
 2. **Contrato** en `/tmp/wt-<nombre>/.tmp/worker-task.md` (agregá `.tmp/` a `.git/info/exclude` si no está). Contexto mínimo, sin prosa:
    ```markdown
+   ---
+   mcp: []       # opcional; ver "Capacidades por tarea"
+   skills: []
+   effort: high
+   ---
    # Objetivo
    <1–3 líneas>
    # Archivos
@@ -31,9 +36,15 @@ Wrapper: `~/.local/bin/agy-worker <task.md> <worktree>`. Semáforo global de 2 w
    `<comando ACOTADO: solo el test/módulo tocado, debe terminar en segundos>`
    ```
    Nunca le pidas la suite completa ni builds largos: sin llamadas al modelo el caché de Gemini (5 min) muere igual. La suite completa la corre Opus.
+
+   **Capacidades por tarea** (las decide Opus; default: ninguna). Cada worker corre en un HOME efímero propio con solo lo declarado. Todo MCP/skill/plugin agrega definiciones al prompt y se paga entero en cada worker (sesión nueva, sin caché): pedí solo lo que la tarea usa de verdad.
+   - `mcp: [nombre]` → de `~/.gemini-worker/mcp_catalog.json` (catálogo solo para workers) o `~/.gemini/config/mcp_config.json`. Ej.: navegador/Playwright solo si tiene que verificar UI.
+   - `skills: [nombre]` → de `~/.agents/skills` o `~/.claude/skills`. Solo si el worker necesita ese procedimiento.
+   - `plugins: [nombre]` → de `~/.gemini/config/plugins`.
+   - Nombres inexistentes fallan antes de arrancar (exit 2, sin gastar cuota). Para ver qué cargaría: `agy-worker --dry-run <task.md> <worktree>`.
 3. **Ejecutar siempre en background** (Bash `run_in_background: true`; esperar la notificación de fin, no hacer polling ni sleep). Hasta 2 a la vez, cada uno en su worktree:
-   `AGY_WORKER_EFFORT=high ~/.local/bin/agy-worker /tmp/wt-<nombre>/.tmp/worker-task.md /tmp/wt-<nombre>`
-   - `medium`: mecánico (renombres masivos, boilerplate, tests simples). `high` (default): coding normal. `xhigh`: solo si `high` falló.
+   `~/.local/bin/agy-worker /tmp/wt-<nombre>/.tmp/worker-task.md /tmp/wt-<nombre>`
+   - Esfuerzo en el frontmatter (`effort:`) o `AGY_WORKER_EFFORT` (que lo pisa). `medium`: mecánico (renombres masivos, boilerplate, tests simples). `high` (default): coding normal. `xhigh`: solo si `high` falló.
    - `AGY_WORKER_SAFE=1` usa `--mode auto` en vez de saltear permisos (más lento, más tokens).
 4. **Revisar sin leer logs verbosos**: solo la línea `DONE:` + `git -C /tmp/wt-<nombre> diff`. Leé `stderr` (`/tmp/agy-worker-locks/logs/*.err`) únicamente si exit ≠ 0 o falla la verificación.
 5. **Integrar y limpiar**:
@@ -46,6 +57,7 @@ Wrapper: `~/.local/bin/agy-worker <task.md> <worktree>`. Semáforo global de 2 w
 Si `agy usage` muestra la cuota semanal agotada (o el worker sale por quota/rate limit), usar el mismo contrato y el mismo worktree con el worker Qwen en Colab: activá las skills `colab-qwen4-strata` y `herdr-core` y lanzá el template `qwen-colab` (`qwen-colab-fast` para mecánico) apuntando a `/tmp/wt-<nombre>`. Revisión e integración idénticas (pasos 4–5). Apagá Colab al terminar el bloque.
 
 ## Notas
-- Entorno del worker: `HOME=~/.gemini-worker/home` (auth enlazada a `~/.gemini`, sin MCP/plugins/skills de usuario, reglas en `~/.gemini-worker/GEMINI.md`). Settings de sesión: `~/.gemini-worker/worker-settings.json`.
+- Entorno del worker: HOME efímero en `/tmp/agy-worker-locks/run-*` armado desde la base `~/.gemini-worker/home` (auth enlazada a `~/.gemini`, reglas en `~/.gemini-worker/GEMINI.md`) + las capacidades del frontmatter; se borra al terminar (`AGY_WORKER_KEEP=1` lo conserva). Si falla, el `cli.log` de agy queda en `/tmp/agy-worker-locks/logs/*.cli.log`.
+- `agy` instala ~21 skills internas propias en cada HOME (no se encontró cómo desactivarlas); si sus descripciones entran al prompt, son piso fijo de tokens. Medir con `--output-format json` cuando haya cuota.
 - El worker no tiene `~/.ssh` ni `gh`: no puede pushear. Commit/push los hace Opus.
 - Si `agy` responde "sign in": correr `agy` interactivo normal una vez (los tokens son symlinks a `~/.gemini`).

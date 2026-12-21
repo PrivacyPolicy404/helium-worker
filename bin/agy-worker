@@ -1,28 +1,101 @@
 #!/usr/bin/env bash
-# agy-worker — ejecuta un contrato de tarea con Gemini Helium en un entorno agy minificado.
-# Uso: agy-worker <task.md> [workdir]
-# Env: AGY_WORKER_EFFORT=low|medium|high|xhigh (default high)
-#      AGY_WORKER_MAX=2 (slots globales)  AGY_WORKER_TIMEOUT=45m
-#      AGY_WORKER_SAFE=1 -> --mode auto en vez de --dangerously-skip-permissions
+# agy-worker — ejecuta un contrato de tarea con Gemini Helium en un HOME efímero y minificado.
+# Uso: agy-worker [--dry-run] <task.md> [workdir]
+#
+# El contrato puede declarar capacidades en un frontmatter YAML (todas opcionales, default: nada):
+#   ---
+#   mcp: [playwright]      # de ~/.gemini-worker/mcp_catalog.json o ~/.gemini/config/mcp_config.json
+#   skills: [herdr-core]   # de ~/.agents/skills o ~/.claude/skills
+#   plugins: [foo]         # de ~/.gemini/config/plugins
+#   effort: medium         # low|medium|high|xhigh
+#   ---
+# Env: AGY_WORKER_EFFORT (pisa el frontmatter; default high)  AGY_WORKER_MAX=2  AGY_WORKER_TIMEOUT=45m
+#      AGY_WORKER_SAFE=1 -> --mode auto   AGY_WORKER_KEEP=1 -> no borrar el HOME efímero
 set -uo pipefail
+shopt -s nullglob dotglob
 
-usage() { echo "uso: agy-worker <task.md> [workdir]" >&2; exit 2; }
-[ $# -ge 1 ] || usage
-TASK=$(realpath -e "$1" 2>/dev/null) || { echo "agy-worker: no existe $1" >&2; exit 2; }
-WORKDIR=$(realpath -e "${2:-$PWD}" 2>/dev/null) || { echo "agy-worker: workdir inválido" >&2; exit 2; }
+die() { echo "agy-worker: $*" >&2; exit 2; }
+DRY=0; [ "${1:-}" = "--dry-run" ] && { DRY=1; shift; }
+[ $# -ge 1 ] || die "uso: agy-worker [--dry-run] <task.md> [workdir]"
+TASK=$(realpath -e "$1" 2>/dev/null) || die "no existe $1"
+WORKDIR=$(realpath -e "${2:-$PWD}" 2>/dev/null) || die "workdir inválido"
 
-EFFORT=${AGY_WORKER_EFFORT:-high}
-case "$EFFORT" in low|medium|high|xhigh) ;; *) echo "agy-worker: effort inválido: $EFFORT" >&2; exit 2;; esac
-MODEL="gemini-helium-$EFFORT"
-MAX=${AGY_WORKER_MAX:-2}
-TIMEOUT=${AGY_WORKER_TIMEOUT:-45m}
-WHOME="$HOME/.gemini-worker/home"
-LOCKDIR=/tmp/agy-worker-locks
+W="$HOME/.gemini-worker"; WHOME="$W/home"; LOCKDIR=/tmp/agy-worker-locks
+MAX=${AGY_WORKER_MAX:-2}; TIMEOUT=${AGY_WORKER_TIMEOUT:-45m}
 AGY=$(command -v agy) || { echo "agy-worker: agy no está en PATH" >&2; exit 127; }
-[ -e "$WHOME/.gemini/oauth_creds.json" ] || { echo "agy-worker: falta $WHOME (auth)" >&2; exit 1; }
+command -v jq >/dev/null || die "falta jq"
+[ -e "$WHOME/.gemini/oauth_creds.json" ] || die "falta $WHOME (corré install.sh)"
+
+# --- frontmatter ---
+FM=""; BODY=$(cat "$TASK")
+if [ "$(head -n1 "$TASK")" = "---" ]; then
+  end=$(awk 'NR>1 && /^---[[:space:]]*$/ {print NR; exit}' "$TASK")
+  [ -n "$end" ] || die "frontmatter sin cierre '---'"
+  FM=$(sed -n "2,$((end - 1))p" "$TASK"); BODY=$(tail -n +"$((end + 1))" "$TASK")
+fi
+fm() { printf '%s\n' "$FM" | sed -nE "s/^$1:[[:space:]]*(.*)$/\1/p" | head -n1 | sed -E 's/#.*//; s/[][,"'\'']/ /g'; }
+read -ra REQ_MCP <<<"$(fm mcp)"; read -ra REQ_SKILLS <<<"$(fm skills)"; read -ra REQ_PLUGINS <<<"$(fm plugins)"
+FM_EFFORT=$(fm effort | tr -d ' ')
+for n in "${REQ_MCP[@]}" "${REQ_SKILLS[@]}" "${REQ_PLUGINS[@]}"; do
+  [[ "$n" =~ ^[A-Za-z0-9._-]+$ ]] || die "nombre inválido en frontmatter: $n"
+done
+
+EFFORT=${AGY_WORKER_EFFORT:-${FM_EFFORT:-high}}
+case "$EFFORT" in low|medium|high|xhigh) ;; *) die "effort inválido: $EFFORT";; esac
+MODEL="gemini-helium-$EFFORT"
+
+# --- resolver capacidades (allowlist: solo lo que ya existe; falla antes de gastar cuota) ---
+CATALOG=$(for f in "$HOME/.gemini/config/mcp_config.json" "$W/mcp_catalog.json"; do
+  if [ -s "$f" ]; then cat "$f"; fi; done | jq -s 'map(.mcpServers // {}) | add // {}') || die "mcp catalog con JSON inválido"
+for n in "${REQ_MCP[@]}"; do
+  jq -e --arg n "$n" 'has($n)' <<<"$CATALOG" >/dev/null || die "MCP '$n' no está en mcp_catalog.json ni en ~/.gemini/config/mcp_config.json"
+done
+declare -a SKILL_SRC=()
+for n in "${REQ_SKILLS[@]}"; do
+  src=""; for d in "$HOME/.agents/skills" "$HOME/.claude/skills"; do [ -f "$d/$n/SKILL.md" ] && { src="$d/$n"; break; }; done
+  [ -n "$src" ] || die "skill '$n' no existe en ~/.agents/skills ni ~/.claude/skills"
+  SKILL_SRC+=("$src")
+done
+for n in "${REQ_PLUGINS[@]}"; do [ -d "$HOME/.gemini/config/plugins/$n" ] || die "plugin '$n' no existe en ~/.gemini/config/plugins"; done
+
+# --- HOME efímero por ejecución: base mínima por symlinks + solo lo pedido ---
+mkdir -p "$LOCKDIR/logs"
+RUN=$(mktemp -d "$LOCKDIR/run-XXXXXX"); RH="$RUN/home"; RG="$RH/.gemini"
+cleanup() { [ "${AGY_WORKER_KEEP:-0}" = 1 ] || rm -rf "$RUN"; }
+trap cleanup EXIT
+mkdir -p "$RG/antigravity-cli" "$RG/config/skills" "$RG/config/plugins"
+for e in "$WHOME"/*; do [ "$(basename "$e")" = .gemini ] || ln -s "$e" "$RH/$(basename "$e")"; done
+for e in "$WHOME/.gemini"/*; do case $(basename "$e") in config|antigravity-cli) ;; *) ln -s "$e" "$RG/$(basename "$e")";; esac; done
+for n in antigravity-oauth-token-unified antigravity-oauth-token-unified-session installation_id settings.json; do
+  [ -e "$WHOME/.gemini/antigravity-cli/$n" ] && ln -s "$WHOME/.gemini/antigravity-cli/$n" "$RG/antigravity-cli/$n"
+done
+ln -s "$W/GEMINI.md" "$RG/config/GEMINI.md"
+jq --args '.plugins += ($ARGS.positional | map({(.): {enabled: true}}) | add // {})' "${REQ_PLUGINS[@]}" \
+  <"$WHOME/.gemini/config/config.json" >"$RG/config/config.json"
+jq --args '{mcpServers: with_entries(select(.key as $k | $ARGS.positional | index($k)))}' "${REQ_MCP[@]}" \
+  <<<"$CATALOG" >"$RG/config/mcp_config.json"
+for s in "${SKILL_SRC[@]}"; do ln -s "$s" "$RG/config/skills/$(basename "$s")"; done
+for n in "${REQ_PLUGINS[@]}"; do ln -s "$HOME/.gemini/config/plugins/$n" "$RG/config/plugins/$n"; done
+
+SETTINGS="$RUN/settings.json"
+jq --arg wd "$WORKDIR" '. + {trustedWorkspaces: [$wd]}' "$W/worker-settings.json" >"$SETTINGS" || exit 1
+
+if [ "${AGY_WORKER_SAFE:-0}" = 1 ]; then PERM=(--mode auto); else PERM=(--mode accept-edits --dangerously-skip-permissions); fi
+EXTRA=(); [ ${#REQ_SKILLS[@]} -eq 0 ] && EXTRA+=(--disable-slash-commands)  # con skills pedidas, no bloquear su expansión
+CAPS="mcp=[${REQ_MCP[*]}] skills=[${REQ_SKILLS[*]}] plugins=[${REQ_PLUGINS[*]}]"
+
+if [ $DRY = 1 ]; then
+  echo "dry-run: $MODEL | $WORKDIR | $CAPS"
+  echo "flags: --model $MODEL ${PERM[*]} ${EXTRA[*]} --settings <worker-settings+trust> --print-timeout $TIMEOUT"
+  echo "--- HOME efímero ($RH) ---"
+  (cd "$RH" && find . -mindepth 1 -maxdepth 4 -not -path './.gemini/antigravity-cli/*/*' | sort | while read -r p; do
+     if [ -L "$p" ]; then echo "$p -> $(readlink "$p")"; else echo "$p"; fi; done)
+  echo "--- mcp_config.json ---"; jq -c . "$RG/config/mcp_config.json"
+  echo "--- prompt: $(printf '%s' "$BODY" | wc -l) líneas de contrato (sin frontmatter) ---"
+  exit 0
+fi
 
 # --- semáforo global: MAX slots con flock (se liberan solos si el proceso muere) ---
-mkdir -p "$LOCKDIR"
 slot=""; waited=0
 while :; do
   for i in $(seq 0 $((MAX - 1))); do
@@ -35,37 +108,29 @@ while :; do
 done
 echo "$$ $(date -Is) $TASK" >&9
 
-# --- logs fuera del repo ---
-TS=$(date +%Y%m%d-%H%M%S)
-LOGBASE="$LOCKDIR/logs/$(basename "$WORKDIR")-$TS-$$"
-mkdir -p "$LOCKDIR/logs"
+LOGBASE="$LOCKDIR/logs/$(basename "$WORKDIR")-$(date +%Y%m%d-%H%M%S)-$$"
 OUT="$LOGBASE.out"; ERR="$LOGBASE.err"
-
 PROMPT="Directorio de trabajo: $WORKDIR
-Contrato de tarea (archivo $TASK):
+Contrato de tarea:
 
-$(cat "$TASK")"
-
-if [ "${AGY_WORKER_SAFE:-0}" = 1 ]; then PERM=(--mode auto); else PERM=(--mode accept-edits --dangerously-skip-permissions); fi
-# settings de sesión: base minimalista + trust del workdir (no toca ningún settings.json)
-SETTINGS="$LOGBASE.settings.json"
-jq --arg wd "$WORKDIR" '. + {trustedWorkspaces: [$wd]}' \
-  "$HOME/.gemini-worker/worker-settings.json" >"$SETTINGS" || exit 1
+$BODY"
 
 cd "$WORKDIR" || exit 1
-echo "agy-worker: slot $slot | $MODEL | $WORKDIR | log $OUT" >&2
-HOME="$WHOME" "$AGY" \
+echo "agy-worker: slot $slot | $MODEL | $CAPS | log $OUT" >&2
+HOME="$RH" "$AGY" \
   --model "$MODEL" \
   "${PERM[@]}" \
-  --disable-slash-commands \
+  "${EXTRA[@]}" \
   --settings "$SETTINGS" \
   --print-timeout "$TIMEOUT" \
   --output-format text \
   -p "$PROMPT" >"$OUT" 2>"$ERR" </dev/null
 rc=$?
 
-# salida mínima para el orquestador: última línea DONE (o cola de stderr si falló)
 echo "agy-worker: exit $rc" >&2
 grep -E '^DONE:' "$OUT" | tail -1 || tail -n 3 "$OUT"
-[ $rc -ne 0 ] && { echo "--- stderr (últimas 20) ---" >&2; tail -n 20 "$ERR" >&2; }
+if [ $rc -ne 0 ]; then
+  cp -L "$RG/antigravity-cli/cli.log" "$LOGBASE.cli.log" 2>/dev/null
+  echo "--- stderr (últimas 20; cli.log en $LOGBASE.cli.log) ---" >&2; tail -n 20 "$ERR" >&2
+fi
 exit $rc
