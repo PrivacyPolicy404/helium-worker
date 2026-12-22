@@ -1,5 +1,4 @@
 {
-  "telemetryEnabled": false,
   "agentMode": "accept-edits",
   "model": "Gemini Helium (High)"
 }

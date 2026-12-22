@@ -24,7 +24,8 @@ W="$HOME/.gemini-worker"; WHOME="$W/home"; LOCKDIR=/tmp/agy-worker-locks
 MAX=${AGY_WORKER_MAX:-2}; TIMEOUT=${AGY_WORKER_TIMEOUT:-45m}
 AGY=$(command -v agy) || { echo "agy-worker: agy no está en PATH" >&2; exit 127; }
 command -v jq >/dev/null || die "falta jq"
-[ -e "$WHOME/.gemini/oauth_creds.json" ] || die "falta $WHOME (corré install.sh)"
+[ -e "$WHOME/.gemini/oauth_creds.json" ] || [ -s "$WHOME/.gemini/antigravity-cli/antigravity-oauth-token-unified" ] \
+  || die "falta auth en $WHOME (logueate con agy y corré install.sh)"
 
 # --- frontmatter ---
 FM=""; BODY=$(cat "$TASK")
@@ -92,9 +93,11 @@ trap cleanup EXIT
 mkdir -p "$RG/antigravity-cli" "$RG/config/skills" "$RG/config/plugins"
 for e in "$WHOME"/*; do [ "$(basename "$e")" = .gemini ] || ln -s "$e" "$RH/$(basename "$e")"; done
 for e in "$WHOME/.gemini"/*; do case $(basename "$e") in config|antigravity-cli) ;; *) ln -s "$e" "$RG/$(basename "$e")";; esac; done
-for n in antigravity-oauth-token-unified antigravity-oauth-token-unified-session installation_id settings.json; do
+for n in antigravity-oauth-token-unified antigravity-oauth-token-unified-session installation_id; do
   [ -e "$WHOME/.gemini/antigravity-cli/$n" ] && ln -s "$WHOME/.gemini/antigravity-cli/$n" "$RG/antigravity-cli/$n"
 done
+# telemetryEnabled va acá: agy 1.6 lo rechaza en --settings, pero lo respeta en settings.json
+jq '. + {telemetryEnabled: false}' "$WHOME/.gemini/antigravity-cli/settings.json" >"$RG/antigravity-cli/settings.json" || exit 1
 ln -s "$W/GEMINI.md" "$RG/config/GEMINI.md"
 jq --args '.plugins += ($ARGS.positional | map({(.): {enabled: true}}) | add // {})' "${REQ_PLUGINS[@]}" \
   <"$WHOME/.gemini/config/config.json" >"$RG/config/config.json"

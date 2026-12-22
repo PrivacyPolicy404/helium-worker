@@ -7,7 +7,8 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 W="$HOME/.gemini-worker"; H="$W/home"; G="$H/.gemini"
 
 for c in agy jq flock git; do command -v "$c" >/dev/null || { echo "falta: $c" >&2; exit 1; }; done
-[ -e "$HOME/.gemini/oauth_creds.json" ] || echo "aviso: ~/.gemini sin login todavía; corré 'agy' una vez." >&2
+# según la versión de agy, la auth está en oauth_creds.json o solo en el token unificado
+[ -e "$HOME/.gemini/oauth_creds.json" ] || [ -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified" ] || echo "aviso: ~/.gemini sin login todavía; corré 'agy' una vez." >&2
 
 link() { # link <destino> <enlace> : reemplaza archivos/enlaces, respalda archivos reales distintos
   local src=$1 dst=$2
